@@ -90,13 +90,19 @@ public struct HTTPClient: Sendable {
     public func channels(_ source: LiveSource) async throws -> [Channel] { try await playlist(source).channels }
     /// A live source's channels, and the XMLTV guide its M3U header names, if any (#802).
     public func playlist(_ source: LiveSource) async throws -> (channels: [Channel], guide: String?) {
-        if let platform = source.platform { return (try await LiveCatalog.channels(platform), nil) }
+        if let platform = source.platform {
+            var channels = try await LiveCatalog.channels(platform)
+            for index in channels.indices { channels[index].sourceID = source.id }
+            return (channels, nil)
+        }
         let (data, finalURL) = try await playlistData(source)
         let text = Playlist.text(data)
         // Every guide the header names, in order (#3810): the next one answers when one is down.
         let guides = Playlist.guideAddress(in: text).map { GuideAddress.pieces($0).compactMap { try? WebAddress.resolve($0, relativeTo: finalURL).absoluteString } }
         let guide = guides.flatMap { $0.isEmpty ? nil : $0.joined(separator: ", ") }
-        return (try Playlist.parse(text, origin: finalURL, headers: source.headers), guide)
+        var channels = try Playlist.parse(text, origin: finalURL, headers: source.headers)
+        for index in channels.indices { channels[index].sourceID = source.id }
+        return (channels, guide)
     }
 
     /// A live source's playlist, also one that Android TVBox players serve from their own local server
@@ -108,14 +114,25 @@ public struct HTTPClient: Sendable {
         case .playlist(let url)?: return try await get(url, headers: source.headers)
         case .text(let text)?: return (Data(text.utf8), nil)
         case .deviceFile?: throw LoopbackPlaylist.deviceFileError
-        case .spider(let query)?:
+        case .spider(var query)?:
             guard let spider = source.spider else { throw LoopbackPlaylist.needsPlugin }
-            let answer = try await CatalogClient(site: spider.site, origin: spider.origin, http: self, jarURL: spider.archive).spiderProxy(query)
-            if let location = answer.location, (300..<400).contains(answer.status) || answer.body.isEmpty {
-                return try await get(location, headers: source.headers)
+            // A relative redirect resolves onto the proxy address itself; follow it as the route it
+            // names (another spider query, a playlist address, the list itself), a few hops at most.
+            for _ in 0..<4 {
+                let answer = try await CatalogClient(site: spider.site, origin: spider.origin, http: self, jarURL: spider.archive).spiderProxy(query)
+                if let location = answer.location, (300..<400).contains(answer.status) || answer.body.isEmpty {
+                    switch LoopbackPlaylist.route(location) {
+                    case .playlist(let url)?: return try await get(url, headers: source.headers)
+                    case .text(let text)?: return (Data(text.utf8), nil)
+                    case .spider(let next)?: query = next; continue
+                    case .deviceFile?: throw LoopbackPlaylist.deviceFileError
+                    case nil: return try await get(location, headers: source.headers)
+                    }
+                }
+                guard (200..<300).contains(answer.status) else { throw TVError.http(answer.status) }
+                return (answer.body, nil)
             }
-            guard (200..<300).contains(answer.status) else { throw TVError.http(answer.status) }
-            return (answer.body, nil)
+            throw TVError.http(310)
         }
     }
 }
