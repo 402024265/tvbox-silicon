@@ -204,10 +204,16 @@ public struct ProgramGuide: Sendable {
         func number(_ range: Range<Int>) -> Int { range.reduce(0) { $0 * 10 + stamp[$1] } }
         var offset = 0
         if parts.count > 1 {
-            let zone = Array(parts[1].utf8)
-            let digits = zone.dropFirst().map { Int($0) - 48 }
-            if zone.count == 5, zone[0] == UInt8(ascii: "+") || zone[0] == UInt8(ascii: "-"), digits.allSatisfy({ (0...9).contains($0) }) {
-                offset = ((digits[0] * 10 + digits[1]) * 60 + digits[2] * 10 + digits[3]) * 60 * (zone[0] == UInt8(ascii: "-") ? -1 : 1)
+            // `+0800`, and the spellings guides also write: `+08:00`, `+08`. Reading only the first
+            // dropped the offset and put every programme hours out.
+            let zone = parts[1]
+            let sign = zone.first == "-" ? -1 : 1
+            let digits = zone.dropFirst().filter { $0 != ":" }
+            if (zone.first == "+" || zone.first == "-"), [2, 4].contains(digits.count), digits.allSatisfy(\.isNumber) {
+                let value = Int(digits) ?? 0
+                let hours = digits.count == 2 ? value : value / 100
+                let minutes = digits.count == 2 ? 0 : value % 100
+                if hours <= 14, minutes < 60 { offset = sign * (hours * 60 + minutes) * 60 }
             }
         }
         let days = daysFromCivil(number(0..<4), number(4..<6), number(6..<8))
@@ -320,11 +326,11 @@ private final class XMLTVReader: NSObject, XMLParserDelegate {
         case "display-name" where channel != nil:
             text = ""; reading = true
         case "programme":
-            guard let id = attributes["channel"], let start = ProgramGuide.xmltvDate(attributes["start"]) else { return }
+            guard let id = attributes["channel"], keeps(id), let start = ProgramGuide.xmltvDate(attributes["start"]) else { return }
             let end = ProgramGuide.xmltvDate(attributes["stop"]) ?? .distantFuture
             // Without an end, a programme that started over half a day before the window is long over.
             let over = end == .distantFuture ? start < from.addingTimeInterval(-43_200) : end <= from
-            guard !over, start < to, keeps(id) else { return }
+            guard !over, start < to else { return }
             programme = (id, start, end); title = nil
         case "title" where programme != nil && title == nil:
             text = ""; reading = true
@@ -342,7 +348,7 @@ private final class XMLTVReader: NSObject, XMLParserDelegate {
             if !name.isEmpty { keys.append(ProgramGuide.key(name)) }
             reading = false
         case "channel":
-            if let channel { channelKeys[channel] = keys; note(channel) }
+            if let channel { channelKeys[channel] = keys; kept[channel] = nil; note(channel) }
             channel = nil; keys = []
         case "title" where programme != nil && title == nil:
             title = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -360,9 +366,9 @@ private final class XMLTVReader: NSObject, XMLParserDelegate {
 }
 
 /// Loads guides and keeps them a while, for the Live tab and the player (#802). XMLTV files are parsed here, off the
-/// main thread.
+/// main thread. What was loaded is kept on disk too (`GuideStore`): a relaunch reads it there instead of asking again.
 public actor ProgramGuides {
-    public static let shared = ProgramGuides()
+    public static let shared = ProgramGuides(store: GuideStore.shared)
     /// Kept by address and by the headers it was asked with (`GuideRequestContext`): a guide one account's
     /// credentials asked for never serves another account, while playlists that ask a guide the same way share it.
     /// A per-channel answer is kept per day too.
@@ -371,61 +377,118 @@ public actor ProgramGuides {
     private var guides: [Key: Loaded] = [:]
     private var loading: [Key: Task<Loaded, Error>] = [:]
     private var days: [Key: (programmes: [Programme], at: Date)] = [:]
+    /// A per-channel request under way, and how many askers wait for it: it ends when the last of them leaves.
+    private var loadingDays: [Key: (task: Task<[Programme]?, Never>, id: UUID, waiters: Int)] = [:]
     /// When a per-channel address that failed may be asked again.
     private var failures: [Key: Date] = [:]
     private let http: HTTPClient
     /// Guides list today and the next days; a few hours on, the programmes kept have moved on.
     private let lifetime: TimeInterval = 3 * 3600
 
-    init(http: HTTPClient = HTTPClient()) { self.http = http }
+    init(http: HTTPClient = HTTPClient(), store: GuideStore? = nil) { self.http = http; self.store = store }
+
+    /// Where loaded guides are kept across launches; nil keeps them in memory only.
+    private let store: GuideStore?
+
+    /// The guide an earlier launch kept on disk for `key` (`GuideStore`), when it is fresh and covers the ask; kept in
+    /// memory too.
+    private func storedGuide(_ key: Key, wanted: Set<String>, lookback: TimeInterval) -> ProgramGuide? {
+        guard let stored = store?.guide(key.url, headers: key.headers, wanted: wanted, lookback: lookback) else { return nil }
+        if guides[key] == nil, guides.count >= 4, let oldest = guides.min(by: { $0.value.at < $1.value.at })?.key { guides[oldest] = nil }
+        guides[key] = Loaded(guide: stored.guide, wanted: stored.wanted, at: stored.at, lookback: stored.lookback)
+        return stored.guide
+    }
 
     /// The XMLTV guide at `url`, for `channels`, asked with the headers `context` gives that address.
     public func guide(_ url: URL, for channels: [Channel], context: GuideRequestContext = .init()) async throws -> ProgramGuide {
+        try Task.checkCancellation()
         let headers = context.headers(for: url), key = Key(url: url, headers: headers)
         let wanted = ProgramGuide.wanted(channels)
         let lookback = ProgramCatchup.lookback(for: channels)
-        if let loaded = guides[key], loaded.wanted.isSuperset(of: wanted), loaded.lookback >= lookback, Date().timeIntervalSince(loaded.at) < lifetime {
-            return loaded.guide
-        }
-        if let task = loading[key] {
+        while let task = loading[key] {
+            if let loaded = guides[key], loaded.wanted.isSuperset(of: wanted), loaded.lookback >= lookback,
+               Date().timeIntervalSince(loaded.at) < lifetime { return loaded.guide }
             let loaded = try await task.value
+            try Task.checkCancellation()
             if loaded.wanted.isSuperset(of: wanted), loaded.lookback >= lookback { return loaded.guide }
         }
+        let kept = guides[key].flatMap { Date().timeIntervalSince($0.at) < lifetime ? $0 : nil }
+        if let kept, kept.wanted.isSuperset(of: wanted), kept.lookback >= lookback {
+            return kept.guide
+        }
         // Another playlist sharing the guide asks for its channels too.
-        let union = guides[key].map { Date().timeIntervalSince($0.at) < lifetime ? $0.wanted.union(wanted) : wanted } ?? wanted
-        let history = max(lookback, guides[key].map { Date().timeIntervalSince($0.at) < lifetime ? $0.lookback : 3600 } ?? 3600)
-        let task = Task { [http] in
+        let union = kept?.wanted.union(wanted) ?? wanted
+        let history = max(lookback, kept?.lookback ?? 3600)
+        if let stored = storedGuide(key, wanted: union, lookback: history) { return stored }
+        let task = Task {
+            defer { loading[key] = nil }
             let (data, _) = try await http.get(url, headers: headers, limit: 60_000_000)
             let now = Date()
-            let guide = try ProgramGuide.xmltv(data, wanted: union, from: now.addingTimeInterval(-history), to: now.addingTimeInterval(30 * 3600))
-            return Loaded(guide: guide, wanted: union, at: now, lookback: history)
+            let guide = try await Task.detached(priority: .utility) {
+                try ProgramGuide.xmltv(data, wanted: union, from: now.addingTimeInterval(-history), to: now.addingTimeInterval(30 * 3600))
+            }.value
+            let loaded = Loaded(guide: guide, wanted: union, at: now, lookback: history)
+            if guides[key] == nil, guides.count >= 4, let oldest = guides.min(by: { $0.value.at < $1.value.at })?.key { guides[oldest] = nil }
+            guides[key] = loaded
+            store?.keep(loaded.guide, url: key.url, headers: key.headers, wanted: loaded.wanted, at: loaded.at, lookback: loaded.lookback)
+            return loaded
         }
         loading[key] = task
-        defer { loading[key] = nil }
         let loaded = try await task.value
-        if guides.count >= 4, let oldest = guides.min(by: { $0.value.at < $1.value.at })?.key { guides[oldest] = nil }
-        guides[key] = loaded
+        try Task.checkCancellation()
         return loaded.guide
     }
 
     /// Programmes on `date` (today by default) from a per-channel address; nil when the ask was cancelled. A failed
     /// ask isn't repeated for a few minutes, and answers with the day's earlier programmes, if any, meanwhile.
     public func schedule(_ address: GuideAddress, name: String, context: GuideRequestContext = .init(), on date: Date = Date()) async -> [Programme]? {
+        guard !Task.isCancelled else { return nil }
         let now = Date(), zone = context.timeZone
         let day = ProgramGuide.dayString(date, timeZone: zone)
         if case let .perChannel(template) = address, !template.contains("{date}"), day != ProgramGuide.dayString(now, timeZone: zone) { return [] }
         guard let url = address.address(for: name, on: date, timeZone: zone) else { return [] }
         let headers = context.headers(for: url), key = Key(url: url, headers: headers, day: day + "|" + zone.identifier)
         if let kept = days[key], now.timeIntervalSince(kept.at) < lifetime { return kept.programmes }
+        if let stored = store?.day(key.url, headers: key.headers, day: key.day) { return stored }
         if let retry = failures[key], now < retry { return days[key]?.programmes ?? [] }
+        let task: Task<[Programme]?, Never>, id: UUID
+        if let existing = loadingDays[key] {
+            (task, id) = (existing.task, existing.id)
+            loadingDays[key]?.waiters += 1
+        } else {
+            let fresh = UUID()
+            task = Task {
+                defer { if loadingDays[key]?.id == fresh { loadingDays[key] = nil } }
+                return await loadDay(key, date: date, zone: zone)
+            }
+            id = fresh
+            loadingDays[key] = (task, fresh, 1)
+        }
+        let result = await withTaskCancellationHandler { await task.value } onCancel: { Task { await self.leaveDay(key, id: id) } }
+        return Task.isCancelled ? nil : result
+    }
+
+    /// An asker of a request under way was cancelled (its row scrolled away). Rows a list scrolls past must not each
+    /// leave a request running: a long list would send hundreds at once, ahead of the rows now on screen.
+    private func leaveDay(_ key: Key, id: UUID) {
+        guard var entry = loadingDays[key], entry.id == id else { return }
+        entry.waiters -= 1
+        if entry.waiters > 0 { loadingDays[key] = entry } else { entry.task.cancel(); loadingDays[key] = nil }
+    }
+
+    private func loadDay(_ key: Key, date: Date, zone: TimeZone) async -> [Programme]? {
+        let url = key.url
         do {
-            let programmes = ProgramGuide.diyp(try await http.get(url, headers: headers).0, on: date, timeZone: zone)
+            let programmes = ProgramGuide.diyp(try await http.get(url, headers: key.headers).0, on: date, timeZone: zone)
+            let now = Date()
             failures[key] = nil
             if days.count > 600 { days = days.filter { now.timeIntervalSince($0.value.at) < lifetime } }
             days[key] = (programmes, now)
+            store?.keep(day: programmes, url: key.url, headers: key.headers, day: key.day, date: date, zone: zone, at: now)
             return programmes
         } catch {
             if error is CancellationError || (error as? URLError)?.code == .cancelled || Task.isCancelled { return nil }
+            let now = Date()
             if failures.count > 600 { failures = failures.filter { now < $0.value } }
             // Once per server, so a diagnostic log says why a guide stays empty (#3810), not once per channel.
             if !failures.keys.contains(where: { $0.url.host() == url.host() }) {
